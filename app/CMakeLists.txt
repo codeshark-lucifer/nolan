@@ -43,6 +43,30 @@ if(TARGET minizip)
     endif()
 endif()
 
+if(WIN32)
+    get_filename_component(_COMPILER_BIN_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(_RUNTIME_SEARCH_DIRS "${_COMPILER_BIN_DIR};$<TARGET_FILE_DIR:olia>")
+    set(_RUNTIME_EXTRA_LIBS "$<TARGET_FILE:olia>")
+
+    if(TARGET minizip)
+        get_target_property(_MINIZIP_TYPE minizip TYPE)
+        if(_MINIZIP_TYPE STREQUAL "SHARED_LIBRARY")
+            string(APPEND _RUNTIME_SEARCH_DIRS ";$<TARGET_FILE_DIR:minizip>")
+            string(APPEND _RUNTIME_EXTRA_LIBS ";$<TARGET_FILE:minizip>")
+        endif()
+    endif()
+
+    add_custom_command(TARGET application POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DAPP_EXE=$<TARGET_FILE:application>
+            -DAPP_DIR=$<TARGET_FILE_DIR:application>
+            "-DEXTRA_DIRS=${_RUNTIME_SEARCH_DIRS}"
+            "-DEXTRA_LIBS=${_RUNTIME_EXTRA_LIBS}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyRuntimeDlls.cmake"
+        COMMENT "Copying runtime DLL dependencies to $<TARGET_FILE_DIR:application>..."
+    )
+endif()
+
 # Windows
 if(WIN32)
     if(MINGW)
