@@ -128,6 +128,7 @@ void LaunchMinecraftAsync(const std::string &versionId)
                 }
             }
         }
+        opts.versionUrl = targetVer.url;
         if (g_Launcher.isolateModdedDirs && targetVer.isModded)
             opts.instanceGameDir = (fs::path(opts.baseGameDir) / "instances" / versionId).string();
         else
@@ -155,6 +156,12 @@ void LaunchMinecraftAsync(const std::string &versionId)
             g_Launcher.downloadProgress,
             [](const std::string &status) { g_Launcher.SetStatus(status); },
             [](const std::string &line) { g_Launcher.AppendLog(line); });
+
+        {
+            auto updatedJavas = PlatformUtils::ScanJavaRuntimes((fs::path(opts.baseGameDir) / "runtime").string());
+            std::lock_guard<std::mutex> lock(g_Launcher.dataMutex);
+            g_Launcher.javaRuntimes = std::move(updatedJavas);
+        }
 
         if (launched)
         {

@@ -42,6 +42,7 @@ struct LaunchOptions
 {
     std::string baseGameDir;
     std::string instanceGameDir;
+    std::string versionUrl;
     std::string customJavaPath;
     std::string customJvmArgs;
     int ramGB = 4;
@@ -82,7 +83,16 @@ public:
         const std::string &gameDir,
         const std::string &versionId,
         json &outMergedData,
-        const std::string &versionUrl = "");
+        const std::string &versionUrl = "",
+        const LogCallback &logCb = nullptr);
+
+    static std::string EnsureJavaRuntime(
+        const std::string &gameDir,
+        const std::string &componentName,
+        int requiredMajorVersion,
+        std::atomic<float> &progressOut,
+        const StatusCallback &statusCb = nullptr,
+        const LogCallback &logCb = nullptr);
 
     static bool EnsureVersionDownloaded(
         const std::string &gameDir,

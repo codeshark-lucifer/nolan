@@ -444,8 +444,25 @@ namespace ForgeInstaller
 
         EnsureLauncherProfilesExists(gameDir);
 
-        auto runtimes = PlatformUtils::ScanJavaRuntimes();
+        auto runtimes = PlatformUtils::ScanJavaRuntimes((fs::path(gameDir) / "runtime").string());
         std::string javaExe = PlatformUtils::PickBestJavaExecutable(runtimes, requiredJava, customJavaPath);
+        if (!PlatformUtils::IsJavaExecutableAvailable(javaExe))
+        {
+            std::string comp = baseData.contains("javaVersion") && baseData["javaVersion"].is_object()
+                                   ? baseData["javaVersion"].value("component", "")
+                                   : "";
+            appendLog("[Forge] No local Java detected. Downloading official Mojang Java runtime...");
+            std::string dlJava = MinecraftLauncher::EnsureJavaRuntime(
+                gameDir, comp, requiredJava, progressOut, statusCb, logCb);
+            if (!dlJava.empty())
+                javaExe = dlJava;
+        }
+        if (!PlatformUtils::IsJavaExecutableAvailable(javaExe))
+        {
+            appendLog("[Forge] ERROR: Java runtime not found (Java " + std::to_string(requiredJava) + " required).");
+            setStatus("Java runtime not found.");
+            return false;
+        }
         appendLog("[Forge] Running installer with Java: " + javaExe);
 
         setStatus("Running Forge installer (patching & downloading libraries)...");

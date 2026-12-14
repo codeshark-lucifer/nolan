@@ -24,7 +24,8 @@ namespace PlatformUtils
     void OpenUrlInBrowser(const std::string &url);
     int GetSystemMemoryGB();
 
-    std::vector<JavaRuntimeInfo> ScanJavaRuntimes();
+    std::vector<JavaRuntimeInfo> ScanJavaRuntimes(const std::string &extraRuntimeRoot = "");
+    bool IsJavaExecutableAvailable(const std::string &javaExe);
     std::string PickBestJavaExecutable(
         const std::vector<JavaRuntimeInfo> &runtimes,
         int requiredMajorVersion,

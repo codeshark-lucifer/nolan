@@ -140,8 +140,8 @@ namespace
             cli->enable_server_certificate_verification(false);
             cli->set_follow_location(true);
             cli->set_keep_alive(true);
-            cli->set_connection_timeout(10, 0);
-            cli->set_read_timeout(30, 0);
+            cli->set_connection_timeout(15, 0);
+            cli->set_read_timeout(120, 0);
             auto *ptr = cli.get();
             pool.emplace(std::move(key), std::move(cli));
             return ptr;
@@ -187,13 +187,21 @@ namespace
                 httplib::SSLClient fresh(host, port);
                 fresh.enable_server_certificate_verification(false);
                 fresh.set_follow_location(true);
-                fresh.set_connection_timeout(10, 0);
-                fresh.set_read_timeout(30, 0);
+                fresh.set_connection_timeout(15, 0);
+                fresh.set_read_timeout(120, 0);
                 auto retryRes = fresh.Get(path, headers);
-                if (retryRes && retryRes->status == 200)
+                if (retryRes)
                 {
-                    outBody = std::move(retryRes->body);
-                    return true;
+                    if ((retryRes->status == 301 || retryRes->status == 302 || retryRes->status == 307 || retryRes->status == 308) &&
+                        retryRes->has_header("Location"))
+                    {
+                        return HttpGetBodyInternal(retryRes->get_header_value("Location"), outBody, redirectDepth + 1);
+                    }
+                    if (retryRes->status == 200)
+                    {
+                        outBody = std::move(retryRes->body);
+                        return true;
+                    }
                 }
                 break;
             }
@@ -202,8 +210,8 @@ namespace
         {
             httplib::Client cli(host, port);
             cli.set_follow_location(true);
-            cli.set_connection_timeout(10, 0);
-            cli.set_read_timeout(30, 0);
+            cli.set_connection_timeout(15, 0);
+            cli.set_read_timeout(120, 0);
             auto res = cli.Get(path, headers);
             if (res && (res->status == 301 || res->status == 302) && res->has_header("Location"))
             {
@@ -945,8 +953,27 @@ bool MinecraftLauncher::DownloadFile(const std::string &url, const std::string &
 
     std::error_code ec;
     fs::path dstPath(savePath);
-    fs::create_directories(dstPath.parent_path(), ec);
-    fs::path tmpPath(savePath + ".part");
+    if (!dstPath.parent_path().empty())
+    {
+        fs::create_directories(dstPath.parent_path(), ec);
+        if (ec && !fs::exists(dstPath.parent_path(), ec))
+            return false;
+    }
+
+    static std::atomic<uint64_t> partCounter{0};
+    fs::path tmpPath(savePath + ".part." + std::to_string(partCounter.fetch_add(1)));
+
+    auto commitTempFile = [&]() -> bool {
+        std::error_code moveEc;
+        fs::rename(tmpPath, dstPath, moveEc);
+        if (!moveEc)
+            return true;
+        moveEc.clear();
+        fs::copy_file(tmpPath, dstPath, fs::copy_options::overwrite_existing, moveEc);
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        return !moveEc;
+    };
 
     std::string body;
     if (HttpGetBodyInternal(url, body) && !body.empty())
@@ -955,13 +982,9 @@ bool MinecraftLauncher::DownloadFile(const std::string &url, const std::string &
         if (out.is_open())
         {
             out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            bool writeOk = static_cast<bool>(out);
             out.close();
-            fs::rename(tmpPath, dstPath, ec);
-            if (!ec)
-                return true;
-            fs::copy_file(tmpPath, dstPath, fs::copy_options::overwrite_existing, ec);
-            fs::remove(tmpPath, ec);
-            if (!ec)
+            if (writeOk && commitTempFile())
                 return true;
         }
     }
@@ -970,8 +993,7 @@ bool MinecraftLauncher::DownloadFile(const std::string &url, const std::string &
     HRESULT hr = URLDownloadToFileA(nullptr, url.c_str(), tmpPath.string().c_str(), 0, nullptr);
     if (SUCCEEDED(hr) && fs::exists(tmpPath, ec) && fs::file_size(tmpPath, ec) > 0)
     {
-        fs::rename(tmpPath, dstPath, ec);
-        if (!ec)
+        if (commitTempFile())
             return true;
     }
 
@@ -1132,8 +1154,14 @@ bool MinecraftLauncher::ResolveVersionJson(
     const std::string &gameDir,
     const std::string &versionId,
     json &outMergedData,
-    const std::string &versionUrl)
+    const std::string &versionUrl,
+    const LogCallback &logCb)
 {
+    auto appendLog = [&](const std::string &s) {
+        if (logCb)
+            logCb(s);
+    };
+
     fs::path jsonPath = fs::path(gameDir) / "versions" / versionId / (versionId + ".json");
     std::error_code ec;
 
@@ -1163,22 +1191,37 @@ bool MinecraftLauncher::ResolveVersionJson(
                 }
             }
         }
-        if (!urlToUse.empty())
+        if (urlToUse.empty())
         {
-            DownloadFile(urlToUse, jsonPath.string());
+            appendLog("[Launcher] ERROR: No manifest URL found for version " + versionId);
+            return false;
+        }
+        if (!DownloadFile(urlToUse, jsonPath.string()))
+        {
+            appendLog("[Launcher] ERROR: Failed to download " + urlToUse + " -> " + jsonPath.string());
+            return false;
         }
     }
 
     if (!fs::exists(jsonPath, ec))
+    {
+        appendLog("[Launcher] ERROR: Version JSON missing at " + jsonPath.string());
         return false;
+    }
 
     std::ifstream f(jsonPath);
     if (!f.is_open())
+    {
+        appendLog("[Launcher] ERROR: Cannot open version JSON at " + jsonPath.string());
         return false;
+    }
     json child = json::parse(f, nullptr, false);
     f.close();
     if (!child.is_object())
+    {
+        appendLog("[Launcher] ERROR: Corrupt version JSON at " + jsonPath.string());
         return false;
+    }
 
     if (!child.contains("inheritsFrom") || !child["inheritsFrom"].is_string() || child["inheritsFrom"].get<std::string>().empty())
     {
@@ -1188,7 +1231,7 @@ bool MinecraftLauncher::ResolveVersionJson(
 
     std::string parentId = child["inheritsFrom"].get<std::string>();
     json parent;
-    if (!ResolveVersionJson(gameDir, parentId, parent))
+    if (!ResolveVersionJson(gameDir, parentId, parent, "", logCb))
         return false;
 
     json merged = parent;
@@ -1277,7 +1320,7 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
     };
 
     setStatus("Resolving version manifest for " + versionId + "...");
-    if (!ResolveVersionJson(gameDir, versionId, outResolvedData, versionUrl))
+    if (!ResolveVersionJson(gameDir, versionId, outResolvedData, versionUrl, logCb))
     {
         appendLog("[Launcher] Failed to resolve JSON for " + versionId);
         return false;
@@ -1287,6 +1330,11 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
     fs::path nativesDir = verDir / "natives";
     std::error_code ec;
     fs::create_directories(verDir, ec);
+    if (ec && !fs::exists(verDir, ec))
+    {
+        appendLog("[Launcher] ERROR: Cannot create version directory " + verDir.string() + " (" + ec.message() + ")");
+        return false;
+    }
     fs::create_directories(nativesDir, ec);
 
     // Ensure client JAR (for vanilla OR parent vanilla jar when inheritsFrom is set)
@@ -1335,6 +1383,7 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
     };
     std::vector<LibTask> missingLibs;
     std::vector<LibTask> nativeLibs;
+    std::set<std::string> queuedLibPaths;
 
     for (const auto &art : allArtifacts)
     {
@@ -1344,7 +1393,7 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
 
         if (!IsFileValid(fullPath, art.size, art.sha1))
         {
-            if (!art.url.empty())
+            if (!art.url.empty() && queuedLibPaths.insert(fullPath).second)
                 missingLibs.push_back({art, fullPath});
         }
     }
@@ -1454,6 +1503,7 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
                     };
                     std::vector<AssetTask> tasks;
                     tasks.reserve(assetData["objects"].size());
+                    std::set<std::string> queuedAssets;
 
                     for (auto &[key, value] : assetData["objects"].items())
                     {
@@ -1465,6 +1515,8 @@ bool MinecraftLauncher::EnsureVersionDownloaded(
                         size_t expectedSize = value.value("size", static_cast<size_t>(0));
 
                         if (IsFileValid(objPath, expectedSize))
+                            continue;
+                        if (!queuedAssets.insert(objPath).second)
                             continue;
 
                         tasks.push_back({
@@ -1568,6 +1620,279 @@ std::string MinecraftLauncher::BuildClasspath(
     return classpath;
 }
 
+std::string MinecraftLauncher::EnsureJavaRuntime(
+    const std::string &gameDir,
+    const std::string &componentName,
+    int requiredMajorVersion,
+    std::atomic<float> &progressOut,
+    const StatusCallback &statusCb,
+    const LogCallback &logCb)
+{
+    auto setStatus = [&](const std::string &s) {
+        if (statusCb)
+            statusCb(s);
+    };
+    auto appendLog = [&](const std::string &s) {
+        if (logCb)
+            logCb(s);
+    };
+
+    auto parseMojangJavaMajor = [](const std::string &verStr) -> int {
+        if (verStr.empty())
+            return 0;
+        try
+        {
+            size_t idx = 0;
+            int first = std::stoi(verStr, &idx);
+            if (first == 1 && idx < verStr.size() && verStr[idx] == '.')
+            {
+                return std::stoi(verStr.substr(idx + 1));
+            }
+            return first;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    };
+
+    setStatus("Fetching Mojang Java runtime index...");
+    constexpr const char *kJavaAllUrl =
+        "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+
+    std::error_code ec;
+    fs::path cacheDir = fs::path(gameDir) / "launcher_cache";
+    fs::path cacheAllPath = cacheDir / "java_runtimes_all.json";
+
+    json allJson;
+    std::string body;
+    if (DownloadString(kJavaAllUrl, body))
+    {
+        allJson = json::parse(body, nullptr, false);
+        if (allJson.is_object() && allJson.contains("windows-x64"))
+        {
+            fs::create_directories(cacheDir, ec);
+            std::ofstream out(cacheAllPath, std::ios::trunc);
+            if (out.is_open())
+                out << body;
+        }
+    }
+    if (!allJson.is_object() && fs::exists(cacheAllPath, ec))
+    {
+        std::ifstream in(cacheAllPath);
+        if (in.is_open())
+            allJson = json::parse(in, nullptr, false);
+    }
+
+    if (!allJson.is_object() || !allJson.contains("windows-x64") || !allJson["windows-x64"].is_object())
+    {
+        appendLog("[Launcher] ERROR: Failed to fetch Mojang Java runtime manifest.");
+        return "";
+    }
+
+    const auto &win64 = allJson["windows-x64"];
+    std::string chosenComp;
+    const json *chosenEntry = nullptr;
+
+    // 1. Exact component requested by version.json (e.g. java-runtime-delta, java-runtime-epsilon)
+    if (!componentName.empty() && win64.contains(componentName) &&
+        win64[componentName].is_array() && !win64[componentName].empty() &&
+        win64[componentName][0].is_object() && win64[componentName][0].contains("manifest"))
+    {
+        chosenComp = componentName;
+        chosenEntry = &win64[componentName][0];
+    }
+
+    // 2. Fallback: match by major version across available Mojang Windows x64 components
+    if (!chosenEntry)
+    {
+        int bestMajor = 0;
+        for (auto &[compKey, arr] : win64.items())
+        {
+            if (!arr.is_array() || arr.empty() || !arr[0].is_object() || !arr[0].contains("manifest"))
+                continue;
+            std::string vName = arr[0].contains("version") && arr[0]["version"].is_object()
+                                    ? arr[0]["version"].value("name", "")
+                                    : "";
+            int maj = parseMojangJavaMajor(vName);
+            if (requiredMajorVersion > 0)
+            {
+                if (maj == requiredMajorVersion)
+                {
+                    chosenComp = compKey;
+                    chosenEntry = &arr[0];
+                    bestMajor = maj;
+                    break;
+                }
+                if (maj >= requiredMajorVersion && (bestMajor == 0 || maj < bestMajor))
+                {
+                    chosenComp = compKey;
+                    chosenEntry = &arr[0];
+                    bestMajor = maj;
+                }
+            }
+            else if (maj > bestMajor)
+            {
+                chosenComp = compKey;
+                chosenEntry = &arr[0];
+                bestMajor = maj;
+            }
+        }
+    }
+
+    if (!chosenEntry || chosenComp.empty())
+    {
+        appendLog("[Launcher] ERROR: No suitable Mojang Java runtime found for Java " +
+                  std::to_string(requiredMajorVersion) + ".");
+        return "";
+    }
+
+    const auto &manifestMeta = (*chosenEntry)["manifest"];
+    std::string manifestUrl = manifestMeta.value("url", "");
+    size_t manifestSize = manifestMeta.value("size", static_cast<size_t>(0));
+    std::string manifestSha1 = manifestMeta.value("sha1", "");
+    if (manifestUrl.empty())
+    {
+        appendLog("[Launcher] ERROR: Mojang Java runtime manifest URL is empty for " + chosenComp);
+        return "";
+    }
+
+    fs::path runtimePlatformDir = fs::path(gameDir) / "runtime" / chosenComp / "windows-x64";
+    fs::path runtimeRoot = runtimePlatformDir / chosenComp;
+    fs::path manifestPath = runtimePlatformDir / (chosenComp + ".json");
+    fs::path javaExe = runtimeRoot / "bin" / "java.exe";
+
+    fs::create_directories(runtimeRoot, ec);
+    if (ec && !fs::exists(runtimeRoot, ec))
+    {
+        appendLog("[Launcher] ERROR: Cannot create Java runtime directory: " + runtimeRoot.string());
+        return "";
+    }
+
+    if (!IsFileValid(manifestPath.string(), manifestSize, manifestSha1))
+    {
+        setStatus("Downloading Java runtime manifest (" + chosenComp + ")...");
+        if (!DownloadFile(manifestUrl, manifestPath.string()))
+        {
+            appendLog("[Launcher] ERROR: Failed to download Java runtime manifest from " + manifestUrl);
+            return "";
+        }
+    }
+
+    std::ifstream mf(manifestPath);
+    if (!mf.is_open())
+        return "";
+    json manifestJson = json::parse(mf, nullptr, false);
+    mf.close();
+
+    if (!manifestJson.is_object() || !manifestJson.contains("files") || !manifestJson["files"].is_object())
+    {
+        appendLog("[Launcher] ERROR: Corrupt Java runtime manifest for " + chosenComp);
+        return "";
+    }
+
+    struct JreFileTask
+    {
+        std::string url;
+        std::string destPath;
+        size_t size = 0;
+        std::string sha1;
+    };
+    std::vector<JreFileTask> tasks;
+
+    for (auto &[relPath, obj] : manifestJson["files"].items())
+    {
+        if (!obj.is_object() || relPath.empty() || relPath.find("..") != std::string::npos)
+            continue;
+
+        std::string type = obj.value("type", "");
+        fs::path fullPath = runtimeRoot / ToBackslashes(relPath);
+
+        if (type == "directory")
+        {
+            fs::create_directories(fullPath, ec);
+        }
+        else if (type == "file" && obj.contains("downloads") && obj["downloads"].is_object() &&
+                 obj["downloads"].contains("raw") && obj["downloads"]["raw"].is_object())
+        {
+            const auto &raw = obj["downloads"]["raw"];
+            std::string url = raw.value("url", "");
+            size_t sz = raw.value("size", static_cast<size_t>(0));
+            std::string sha1 = raw.value("sha1", "");
+            if (!url.empty() && !IsFileValid(fullPath.string(), sz, sha1))
+            {
+                tasks.push_back({url, fullPath.string(), sz, sha1});
+            }
+        }
+    }
+
+    if (!tasks.empty())
+    {
+        appendLog("[Launcher] Downloading Mojang Java runtime (" + chosenComp + ", " +
+                  std::to_string(tasks.size()) + " files)...");
+        progressOut = 0.0f;
+
+        std::atomic<size_t> nextIdx{0};
+        std::atomic<size_t> doneCount{0};
+        std::mutex failedMutex;
+        std::vector<size_t> failedIndices;
+        const size_t total = tasks.size();
+        const size_t workersCount = std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency()));
+
+        std::vector<std::thread> workers;
+        for (size_t t = 0; t < workersCount; ++t)
+        {
+            workers.emplace_back([&]() {
+                while (true)
+                {
+                    size_t idx = nextIdx.fetch_add(1);
+                    if (idx >= total)
+                        break;
+                    const auto &task = tasks[idx];
+                    bool ok = DownloadFile(task.url, task.destPath);
+                    if (!ok)
+                    {
+                        std::lock_guard<std::mutex> lock(failedMutex);
+                        failedIndices.push_back(idx);
+                    }
+                    size_t done = doneCount.fetch_add(1) + 1;
+                    progressOut = static_cast<float>(done) / static_cast<float>(total);
+                    if (done % 5 == 0 || done == total)
+                    {
+                        setStatus("Downloading Java runtime (" + std::to_string(done) + "/" + std::to_string(total) + ")...");
+                    }
+                }
+            });
+        }
+        for (auto &w : workers)
+            if (w.joinable()) w.join();
+
+        // Retry any failed files sequentially once
+        size_t stillFailed = 0;
+        for (size_t idx : failedIndices)
+        {
+            const auto &task = tasks[idx];
+            if (!DownloadFile(task.url, task.destPath))
+                stillFailed++;
+        }
+        if (stillFailed > 0)
+        {
+            appendLog("[Launcher] ERROR: " + std::to_string(stillFailed) +
+                      " Java runtime file(s) failed to download.");
+            return "";
+        }
+    }
+
+    if (!fs::exists(javaExe, ec))
+    {
+        appendLog("[Launcher] ERROR: Downloaded Java runtime is missing bin/java.exe at " + javaExe.string());
+        return "";
+    }
+
+    appendLog("[Launcher] Mojang Java runtime ready: " + javaExe.string());
+    return javaExe.string();
+}
+
 bool MinecraftLauncher::LaunchGame(
     const PlayerProfile &profile,
     const std::string &versionId,
@@ -1579,19 +1904,30 @@ bool MinecraftLauncher::LaunchGame(
     std::string baseDir = options.baseGameDir.empty() ? GetDefaultMinecraftDir() : options.baseGameDir;
     std::string effectiveGameDir = options.instanceGameDir.empty() ? baseDir : options.instanceGameDir;
     std::error_code ec;
+    fs::create_directories(baseDir, ec);
+    if (ec && !fs::exists(baseDir, ec))
+    {
+        if (logCb)
+            logCb("[Launcher] ERROR: Cannot access game directory " + baseDir + " (" + ec.message() + ")");
+        return false;
+    }
+    ec.clear();
     fs::create_directories(effectiveGameDir, ec);
+    if (ec && !fs::exists(effectiveGameDir, ec))
+    {
+        if (logCb)
+            logCb("[Launcher] ERROR: Cannot access instance directory " + effectiveGameDir + " (" + ec.message() + ")");
+        return false;
+    }
     fs::create_directories(fs::path(effectiveGameDir) / "mods", ec);
 
     json verData;
-    if (!EnsureVersionDownloaded(baseDir, versionId, verData, progressOut, "", statusCb, logCb))
+    if (!EnsureVersionDownloaded(baseDir, versionId, verData, progressOut, options.versionUrl, statusCb, logCb))
     {
         if (logCb)
             logCb("[Launcher] Could not prepare version " + versionId);
         return false;
     }
-
-    if (statusCb)
-        statusCb("Starting Minecraft " + versionId + "...");
 
     std::string assetsDir = (fs::path(baseDir) / "assets").string();
     std::string nativesDir = (fs::path(baseDir) / "versions" / versionId / "natives").string();
@@ -1603,29 +1939,118 @@ bool MinecraftLauncher::LaunchGame(
 
     std::string classpath = BuildClasspath(baseDir, versionId, verData);
 
-    // Pick appropriate Java executable based on version.json javaVersion.majorVersion
+    // Pick or auto-download appropriate Java executable based on version.json javaVersion
     int requiredJavaMajor = 0;
+    std::string requiredJavaComponent;
     if (verData.contains("javaVersion") && verData["javaVersion"].is_object())
     {
         requiredJavaMajor = verData["javaVersion"].value("majorVersion", 0);
+        requiredJavaComponent = verData["javaVersion"].value("component", "");
     }
     else if (verData.contains("inheritsFrom"))
     {
-        // Legacy Forge 1.7.10 - 1.12.2 prefers Java 8 if present
+        // Legacy Forge 1.7.10 - 1.12.2 prefers Java 8
         requiredJavaMajor = 8;
+        requiredJavaComponent = "jre-legacy";
     }
 
-    auto runtimes = PlatformUtils::ScanJavaRuntimes();
-    std::string javaExe = PlatformUtils::PickBestJavaExecutable(runtimes, requiredJavaMajor, options.customJavaPath);
+    std::string runtimeRoot = (fs::path(baseDir) / "runtime").string();
+    auto runtimes = PlatformUtils::ScanJavaRuntimes(runtimeRoot);
+
+    std::string javaExe;
     int chosenMajor = 0;
-    for (const auto &rt : runtimes)
+
+    if (!options.customJavaPath.empty() && fs::exists(options.customJavaPath, ec) && !fs::is_directory(options.customJavaPath, ec))
     {
-        if (rt.path == javaExe)
+        javaExe = options.customJavaPath;
+        for (const auto &rt : runtimes)
         {
-            chosenMajor = rt.majorVersion;
-            break;
+            if (rt.path == javaExe)
+            {
+                chosenMajor = rt.majorVersion;
+                break;
+            }
         }
     }
+    else
+    {
+        // Prefer exact major version match; for modern Java (>=17), allow >= requiredMajorVersion
+        const JavaRuntimeInfo *matched = nullptr;
+        if (requiredJavaMajor > 0)
+        {
+            for (const auto &rt : runtimes)
+            {
+                if (rt.majorVersion == requiredJavaMajor)
+                {
+                    matched = &rt;
+                    break;
+                }
+            }
+            if (!matched && requiredJavaMajor >= 17)
+            {
+                for (const auto &rt : runtimes)
+                {
+                    if (rt.majorVersion >= requiredJavaMajor)
+                    {
+                        if (!matched || rt.majorVersion < matched->majorVersion)
+                            matched = &rt;
+                    }
+                }
+            }
+        }
+        else if (!runtimes.empty())
+        {
+            matched = &runtimes.front();
+        }
+
+        if (matched)
+        {
+            javaExe = matched->path;
+            chosenMajor = matched->majorVersion;
+        }
+        else
+        {
+            if (logCb)
+            {
+                logCb("[Launcher] No compatible Java" +
+                      (requiredJavaMajor > 0 ? " " + std::to_string(requiredJavaMajor) : "") +
+                      " runtime detected locally. Downloading official Mojang Java runtime...");
+            }
+            std::string downloadedJava = EnsureJavaRuntime(
+                baseDir, requiredJavaComponent, requiredJavaMajor, progressOut, statusCb, logCb);
+            if (!downloadedJava.empty())
+            {
+                javaExe = downloadedJava;
+                chosenMajor = requiredJavaMajor;
+            }
+            else if (!runtimes.empty())
+            {
+                javaExe = PlatformUtils::PickBestJavaExecutable(runtimes, requiredJavaMajor, "");
+                for (const auto &rt : runtimes)
+                {
+                    if (rt.path == javaExe)
+                    {
+                        chosenMajor = rt.majorVersion;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!PlatformUtils::IsJavaExecutableAvailable(javaExe))
+    {
+        if (logCb)
+        {
+            logCb("[Launcher] ERROR: Java runtime not found" +
+                  (requiredJavaMajor > 0 ? " (Java " + std::to_string(requiredJavaMajor) + " required)" : "") +
+                  ". Install Java or select java.exe in Settings -> Java & Performance.");
+        }
+        return false;
+    }
+
+    if (statusCb)
+        statusCb("Starting Minecraft " + versionId + "...");
 
     std::unordered_map<std::string, std::string> vars = {
         {"auth_player_name", profile.username},
@@ -1737,6 +2162,8 @@ bool MinecraftLauncher::LaunchGame(
             CloseHandle(pi.hThread);
             return true;
         }
+        if (logCb)
+            logCb("[Launcher] ERROR: CreateProcessA failed (code " + std::to_string(GetLastError()) + ")");
         return false;
     }
 

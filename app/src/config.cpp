@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "engine/engine.h"
+#include "launcher/launcher.hpp"
 #include "state.hpp"
 
 #define WIN32_LEAN_AND_MEAN
@@ -7,12 +8,90 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+
+namespace
+{
+    std::string NormalizePathLower(std::string p)
+    {
+        std::replace(p.begin(), p.end(), '/', '\\');
+        while (p.size() > 3 && p.back() == '\\')
+            p.pop_back();
+        std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return p;
+    }
+
+    bool IsForeignMissingUserProfilePath(const std::string &dir)
+    {
+        const char *userProfileEnv = std::getenv("USERPROFILE");
+        if (!userProfileEnv || !userProfileEnv[0])
+            return false;
+
+        std::string normDir = NormalizePathLower(dir);
+        std::string normProfile = NormalizePathLower(userProfileEnv);
+
+        fs::path profilePath(normProfile);
+        fs::path usersRoot = profilePath.parent_path(); // e.g. c:\users
+        std::string usersPrefix = NormalizePathLower(usersRoot.string());
+        if (usersPrefix.empty())
+            return false;
+        if (usersPrefix.back() != '\\')
+            usersPrefix.push_back('\\');
+
+        if (normDir.rfind(usersPrefix, 0) != 0)
+            return false;
+
+        // Extract the profile folder segment right after the Users root directory
+        size_t nextSlash = normDir.find('\\', usersPrefix.size());
+        std::string targetProfile = (nextSlash == std::string::npos)
+                                        ? normDir
+                                        : normDir.substr(0, nextSlash);
+
+        if (targetProfile == normProfile)
+            return false;
+
+        // Points to another Windows user's folder (e.g. copied data.json from another PC)
+        std::error_code ec;
+        return !fs::exists(dir, ec);
+    }
+
+    bool IsGameDirUsable(const std::string &dir)
+    {
+        if (dir.empty())
+            return false;
+        if (IsForeignMissingUserProfilePath(dir))
+            return false;
+
+        std::error_code ec;
+        if (!fs::exists(dir, ec))
+        {
+            fs::create_directories(dir, ec);
+            if (ec || !fs::exists(dir, ec))
+                return false;
+        }
+        if (!fs::is_directory(dir, ec))
+            return false;
+
+        // Verify write permissions with a tiny probe file
+        fs::path probe = fs::path(dir) / ".nolan_write_test";
+        std::ofstream testOut(probe, std::ios::trunc);
+        if (!testOut.is_open())
+            return false;
+        testOut.close();
+        fs::remove(probe, ec);
+        return true;
+    }
+} // namespace
 
 static std::string GetConfigFilePath()
 {
@@ -33,6 +112,15 @@ void SaveConfig()
     if (!file.is_open())
         return;
 
+    // Store empty minecraftDirectory when using the default %APPDATA%\.minecraft
+    // so copying the launcher folder to another PC never hardcodes a developer's username.
+    std::string savedMcDir = g_Launcher.minecraftDirectory;
+    std::string defaultMcDir = MinecraftLauncher::GetDefaultMinecraftDir();
+    if (NormalizePathLower(savedMcDir) == NormalizePathLower(defaultMcDir))
+    {
+        savedMcDir.clear();
+    }
+
     json cfg = {
         {"username", g_Launcher.username},
         {"profileName", g_Launcher.profileName},
@@ -47,7 +135,7 @@ void SaveConfig()
         {"vsyncEnabled", g_Launcher.vsyncEnabled},
         {"captureGameLogs", g_Launcher.captureGameLogs},
         {"ramAllocation", g_Launcher.ramAllocation},
-        {"minecraftDirectory", g_Launcher.minecraftDirectory},
+        {"minecraftDirectory", savedMcDir},
         {"customJavaPath", g_Launcher.customJavaPath},
         {"customJvmArgs", g_Launcher.customJvmArgs},
         {"selectedVersion", g_Launcher.selectedVersion},
@@ -84,9 +172,40 @@ void LoadConfig()
     copyStr("username", g_Launcher.username, sizeof(g_Launcher.username));
     copyStr("profileName", g_Launcher.profileName, sizeof(g_Launcher.profileName));
     copyStr("accountType", g_Launcher.accountType, sizeof(g_Launcher.accountType));
-    copyStr("minecraftDirectory", g_Launcher.minecraftDirectory, sizeof(g_Launcher.minecraftDirectory));
-    copyStr("customJavaPath", g_Launcher.customJavaPath, sizeof(g_Launcher.customJavaPath));
     copyStr("customJvmArgs", g_Launcher.customJvmArgs, sizeof(g_Launcher.customJvmArgs));
+
+    // Validate minecraftDirectory before adopting it; fall back to this PC's %APPDATA%\.minecraft
+    if (cfg.contains("minecraftDirectory") && cfg["minecraftDirectory"].is_string())
+    {
+        std::string savedDir = cfg["minecraftDirectory"].get<std::string>();
+        if (!savedDir.empty())
+        {
+            if (IsGameDirUsable(savedDir))
+            {
+                std::strncpy(g_Launcher.minecraftDirectory, savedDir.c_str(), sizeof(g_Launcher.minecraftDirectory) - 1);
+                g_Launcher.minecraftDirectory[sizeof(g_Launcher.minecraftDirectory) - 1] = '\0';
+            }
+            else
+            {
+                std::string fallbackDir = MinecraftLauncher::GetDefaultMinecraftDir();
+                std::strncpy(g_Launcher.minecraftDirectory, fallbackDir.c_str(), sizeof(g_Launcher.minecraftDirectory) - 1);
+                g_Launcher.minecraftDirectory[sizeof(g_Launcher.minecraftDirectory) - 1] = '\0';
+                g_Launcher.AppendLog("[Launcher] Saved game directory unavailable (" + savedDir + "), using " + fallbackDir);
+            }
+        }
+    }
+
+    // Only adopt customJavaPath if the executable actually exists on this device
+    if (cfg.contains("customJavaPath") && cfg["customJavaPath"].is_string())
+    {
+        std::string savedJava = cfg["customJavaPath"].get<std::string>();
+        std::error_code ec;
+        if (!savedJava.empty() && fs::exists(savedJava, ec) && !fs::is_directory(savedJava, ec))
+        {
+            std::strncpy(g_Launcher.customJavaPath, savedJava.c_str(), sizeof(g_Launcher.customJavaPath) - 1);
+            g_Launcher.customJavaPath[sizeof(g_Launcher.customJavaPath) - 1] = '\0';
+        }
+    }
 
     g_Launcher.isOnlineMode = cfg.value("isOnlineMode", g_Launcher.isOnlineMode);
     g_Launcher.closeAfterLaunch = cfg.value("closeAfterLaunch", g_Launcher.closeAfterLaunch);

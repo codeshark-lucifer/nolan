@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 
 void SettingsPage::DrawSidebar(float height)
 {
@@ -204,12 +205,18 @@ void SettingsPage::DrawJavaAndPerformance()
         SaveConfig();
     }
 
-    if (!g_Launcher.javaRuntimes.empty())
+    std::vector<JavaRuntimeInfo> javasSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_Launcher.dataMutex);
+        javasSnapshot = g_Launcher.javaRuntimes;
+    }
+
+    if (!javasSnapshot.empty())
     {
         ImGui::SetNextItemWidth(std::min(560.0f, availW - 110.0f));
         if (ImGui::BeginCombo("##DetectedJavas", "Quick-pick detected Java installation..."))
         {
-            for (const auto &rt : g_Launcher.javaRuntimes)
+            for (const auto &rt : javasSnapshot)
             {
                 if (ImGui::Selectable(rt.label.c_str()))
                 {
@@ -221,10 +228,19 @@ void SettingsPage::DrawJavaAndPerformance()
             ImGui::EndCombo();
         }
         ImGui::SameLine(0.0f, 8.0f);
-        if (ImGui::Button("Rescan", ImVec2(90.0f, 32.0f)))
-        {
-            g_Launcher.javaRuntimes = PlatformUtils::ScanJavaRuntimes();
-        }
+    }
+    else
+    {
+        ImGui::TextColored(ImVec4(0.65f, 0.72f, 0.82f, 1.0f),
+                           "No local Java detected - the official Mojang Java runtime will download automatically on Play.");
+        ImGui::SameLine(0.0f, 8.0f);
+    }
+    if (ImGui::Button("Rescan", ImVec2(90.0f, 32.0f)))
+    {
+        auto scanned = PlatformUtils::ScanJavaRuntimes(
+            (std::filesystem::path(g_Launcher.GetGameDir()) / "runtime").string());
+        std::lock_guard<std::mutex> lock(g_Launcher.dataMutex);
+        g_Launcher.javaRuntimes = std::move(scanned);
     }
 
     ImGui::Dummy(ImVec2(0.0f, 8.0f));

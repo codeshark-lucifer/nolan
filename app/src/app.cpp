@@ -15,6 +15,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 void setup()
@@ -57,9 +58,10 @@ void setup()
     }
 
     g_Launcher.systemMemoryGB = PlatformUtils::GetSystemMemoryGB();
-    g_Launcher.javaRuntimes = PlatformUtils::ScanJavaRuntimes();
 
     LoadConfig();
+    g_Launcher.javaRuntimes = PlatformUtils::ScanJavaRuntimes(
+        (std::filesystem::path(g_Launcher.GetGameDir()) / "runtime").string());
     RefreshModsCache(true);
     RefreshVersionsAsync();
 }

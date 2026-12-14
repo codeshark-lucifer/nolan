@@ -93,6 +93,8 @@ namespace PlatformUtils
             std::string line;
             while (std::getline(in, line))
             {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                    line.pop_back();
                 if (line.rfind("JAVA_VERSION=", 0) == 0)
                 {
                     std::string val = line.substr(13);
@@ -277,7 +279,19 @@ namespace PlatformUtils
         return 16;
     }
 
-    std::vector<JavaRuntimeInfo> ScanJavaRuntimes()
+    bool IsJavaExecutableAvailable(const std::string &javaExe)
+    {
+        if (javaExe.empty())
+            return false;
+        std::error_code ec;
+        if (fs::exists(javaExe, ec) && !fs::is_directory(javaExe, ec))
+            return true;
+
+        char foundPath[MAX_PATH] = {0};
+        return SearchPathA(nullptr, javaExe.c_str(), nullptr, MAX_PATH, foundPath, nullptr) > 0;
+    }
+
+    std::vector<JavaRuntimeInfo> ScanJavaRuntimes(const std::string &extraRuntimeRoot)
     {
         std::vector<JavaRuntimeInfo> runtimes;
         std::set<std::string> seenLower;
@@ -344,13 +358,62 @@ namespace PlatformUtils
             }
         };
 
-        // 1. JAVA_HOME
+        // Scans Mojang runtime layouts:
+        // <root>/<component>/<platform>/<component>/bin/java.exe
+        // <root>/<component>/<platform>/bin/java.exe
+        // <root>/<component>/bin/java.exe
+        auto scanMojangRuntimeRoot = [&](const fs::path &root) {
+            std::error_code ec;
+            if (root.empty() || !fs::exists(root, ec) || !fs::is_directory(root, ec))
+                return;
+            for (const auto &comp : fs::directory_iterator(root, ec))
+            {
+                if (!comp.is_directory(ec))
+                    continue;
+                tryAddJava(comp.path() / "bin" / "java.exe");
+                for (const auto &plat : fs::directory_iterator(comp.path(), ec))
+                {
+                    if (!plat.is_directory(ec))
+                        continue;
+                    tryAddJava(plat.path() / "bin" / "java.exe");
+                    for (const auto &inner : fs::directory_iterator(plat.path(), ec))
+                    {
+                        if (inner.is_directory(ec))
+                        {
+                            tryAddJava(inner.path() / "bin" / "java.exe");
+                        }
+                    }
+                }
+            }
+        };
+
+        // 1. Launcher-managed / gameDir runtime folder
+        if (!extraRuntimeRoot.empty())
+        {
+            scanMojangRuntimeRoot(extraRuntimeRoot);
+        }
+
+        // 2. Mojang official launcher bundled runtimes
+        if (const char *appData = std::getenv("APPDATA"))
+        {
+            scanMojangRuntimeRoot(fs::path(appData) / ".minecraft" / "runtime");
+        }
+        if (const char *localAppData = std::getenv("LOCALAPPDATA"))
+        {
+            scanMojangRuntimeRoot(
+                fs::path(localAppData) / "Packages" /
+                "Microsoft.4297127D64EC6_8wekyb3d8bbwe" / "LocalCache" / "Local" / "runtime");
+        }
+        scanMojangRuntimeRoot("C:\\Program Files (x86)\\Minecraft Launcher\\runtime");
+        scanMojangRuntimeRoot("C:\\Program Files\\Minecraft Launcher\\runtime");
+
+        // 3. JAVA_HOME
         if (const char *javaHome = std::getenv("JAVA_HOME"))
         {
             tryAddJava(fs::path(javaHome) / "bin" / "java.exe");
         }
 
-        // 2. Common Windows JDK/JRE vendors
+        // 4. Common Windows JDK/JRE vendors
         const std::vector<std::string> roots = {
             "C:\\Program Files\\Java",
             "C:\\Program Files\\Eclipse Adoptium",
@@ -358,6 +421,9 @@ namespace PlatformUtils
             "C:\\Program Files\\Amazon Corretto",
             "C:\\Program Files\\Zulu",
             "C:\\Program Files\\BellSoft",
+            "C:\\Program Files\\Semeru",
+            "C:\\Program Files\\OpenJDK",
+            "C:\\Program Files\\SapMachine",
             "C:\\Program Files (x86)\\Java"
         };
         for (const auto &r : roots)
@@ -365,7 +431,7 @@ namespace PlatformUtils
             scanVendorRoot(r);
         }
 
-        // 3. PATH lookup via SearchPathA
+        // 5. PATH lookup via SearchPathA
         char foundPath[MAX_PATH] = {0};
         if (SearchPathA(nullptr, "java.exe", nullptr, MAX_PATH, foundPath, nullptr) > 0)
         {

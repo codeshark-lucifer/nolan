@@ -239,9 +239,16 @@ void PlayPage::DrawQuickStatsRow(float width)
                  UITheme::ForgeAmber, 2);
 
     std::string ramVal = std::to_string(g_Launcher.ramAllocation) + " GB / " + std::to_string(g_Launcher.systemMemoryGB) + " GB";
-    std::string javaSub = g_Launcher.javaRuntimes.empty()
-                              ? "Using PATH java.exe"
-                              : "Java " + std::to_string(g_Launcher.javaRuntimes[0].majorVersion) + " detected";
+    std::string javaSub;
+    {
+        std::lock_guard<std::mutex> lock(g_Launcher.dataMutex);
+        if (g_Launcher.javaRuntimes.empty())
+            javaSub = "Auto-download on Play";
+        else if (g_Launcher.javaRuntimes[0].majorVersion > 0)
+            javaSub = "Java " + std::to_string(g_Launcher.javaRuntimes[0].majorVersion) + " detected";
+        else
+            javaSub = "System Java detected";
+    }
     drawStatCard(2, "MEMORY & JAVA", ramVal, javaSub, UITheme::IconType::Gear,
                  UITheme::BlueAccent, 3);
 
